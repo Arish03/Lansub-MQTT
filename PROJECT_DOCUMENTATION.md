@@ -1,486 +1,369 @@
-# Lansub MQTT — Complete System Documentation & User Guide
+# Lansub MQTT — Complete Project Analysis & System Documentation
 
 ---
 
 ## 1. Executive Overview
 
-**Lansub MQTT** is a full-stack, enterprise-ready IoT telemetry streaming, device monitoring, and automated fail-safe platform. It provides end-to-end real-time synchronization between edge devices (microcontrollers, PLC gateways, IoT sensors) and modern web dashboards via MQTT brokers and WebSocket event streaming.
+**Lansub MQTT** is a full-stack IoT telemetry streaming, device monitoring, and automated fail-safe platform. It bridges edge devices (microcontrollers, industrial gateways, and simulators) with a browser-based operational dashboard using **Eclipse Mosquitto 2**, an asynchronous **FastAPI** backend (`aiomqtt`, `SQLAlchemy` + `asyncpg`), **PostgreSQL 16**, and a **Next.js 15 / React 18** frontend powered by **Zustand** and **WebSockets**.
 
-```
+```text
 +-------------------------------------------------------------------------+
 |                              EDGE TIER                                  |
 |   ESP32 / Arduino / RPi        Industrial Sensors      Python Simulator |
-|   (sensor/temperature)          (factory/power)          (test/stream)  |
+|   (sensor/temperature)         (factory/machine1/power)  (scripts/sim)  |
 +-------------------------------------------------------------------------+
                                     |
-                                    | MQTT (TCP 1883/7003, WS 9001/7004)
+                                    | MQTT (TCP 1883 / host 7003)
                                     v
 +-------------------------------------------------------------------------+
 |                           BROKER TIER                                   |
 |                        Eclipse Mosquitto 2.x                            |
-|                     (or HiveMQ / EMQX / AWS IoT)                        |
+|               (or external HiveMQ / EMQX / AWS IoT broker)              |
 +-------------------------------------------------------------------------+
                                     |
-                                    | aiomqtt (Async MQTT Worker)
+                                    | aiomqtt (Async BrokerClientWorker)
                                     v
 +-------------------------------------------------------------------------+
 |                          BACKEND ENGINE                                 |
 |                       FastAPI (Python 3.12)                             |
-|  * MQTT Manager (Auto-Reconnect)     * Rule Engine (Fail-safe Action)   |
-|  * Async Ingest Queue (Batch DB)     * WebSocket Hub (Real-time Fanout) |
-|  * Retention Cleanup Worker (Hourly) * Security (JWT + Fernet + Argon2) |
+|  * MQTTManager (multi-broker workers, auto-reconnect, pub queue)        |
+|  * IngestService (JSON/JSONPath/numeric/text parser + batch DB queue)   |
+|  * RuleEngine (threshold evaluation, duration, cooldown, audit logs)    |
+|  * WebSocketHub (/ws per-user isolated fan-out & topic filtering)       |
+|  * RetentionWorker (hourly purge per topic retain_days)                 |
+|  * Security (JWT HS256, Argon2/PBKDF2 passwords, Fernet broker secrets) |
 +-------------------------------------------------------------------------+
            |                                             |
-           | AsyncPG                                     | WebSockets
+           | AsyncPG                                     | WebSocket (/ws)
            v                                             v
 +-----------------------+              +----------------------------------+
 |     DATABASE TIER     |              |          FRONTEND TIER           |
-|    PostgreSQL 16      |              |          Next.js 15 (React 18)   |
-|  - Telemetry Messages |              |  - Real-time KPI Stat Cards      |
-|  - User Credentials   |              |  - Multi-Line Comparison Charts  |
-|  - Topic Configs      |              |  - Speedometer Radial Gauges     |
-|  - Digital Twins      |              |  - Relay Switches & Action Btns  |
-|  - Automation Rules   |              |  - Rule Builder & Toast Alarms   |
+|    PostgreSQL 16      |              |     Next.js 15 / React 18        |
+|  - users              |              |  - Zustand ring buffers (300 pts)|
+|  - brokers            |              |  - StatCards, Gauges, LineCharts |
+|  - topics             |              |  - Switch & Action Button widgets|
+|  - messages (JSONB)   |              |  - Rules & Alarms builder + logs |
+|  - dashboards/widgets |              |  - Live Data stream & History CSV|
+|  - rules & rule_logs  |              |  - Next-Gen Labs (Twin / Copilot)|
 +-----------------------+              +----------------------------------+
 ```
 
 ---
 
-## 2. Where Data is Saved (Data Persistence Architecture)
-
-All application data is persisted across distinct storage tiers with defined life cycles:
-
-### 2.1. PostgreSQL Relational Database (Long-Term Storage)
-The primary persistent store runs on **PostgreSQL 16** (container `lansub-mqtt-postgres`, host port `7005`, internal port `5432`, database `mqtt`).
-
-```
-                              DATABASE SCHEMA
-                              ===============
-
-   +-------------------+          +-------------------+
-   |       users       | 1      * |      brokers      |
-   |-------------------|----------|-------------------|
-   | id (UUID, PK)     |          | id (UUID, PK)     |
-   | email (Unique)    |          | user_id (FK)      |
-   | password_hash     |          | name, host, port  |
-   | created_at        |          | username, tls     |
-   +-------------------+          | password_enc      |
-        | 1        | 1            +-------------------+
-        |          |                        | 1
-        | *        | *                      | *
-   +------------+ +-------------+    +-------------------+
-   | dashboards | |    rules    |    |      topics       |
-   |------------| |-------------|    |-------------------|
-   | id (PK)    | | id (PK)     |    | id (UUID, PK)     |
-   | user_id    | | user_id     |    | user_id (FK)      |
-   | name       | | condition   |    | broker_id (FK)    |
-   | layout     | | action      |    | pattern, label    |
-   +------------+ +-------------+    | payload_format    |
-        | 1            | 1           | value_path, unit  |
-        | *            | *           | min/max threshold |
-   +------------+ +-------------+    | retain_days       |
-   |  widgets   | | rule_logs   |    +-------------------+
-   |------------| |-------------|              | 1
-   | id (PK)    | | id (PK)     |              | *
-   | type       | | triggered_at|    +-------------------+
-   | topic_id   | | trigger_val |    |     messages      |
-   | config     | | action_taken|    |-------------------|
-   +------------+ +-------------+    | id (UUID, PK)     |
-                                     | topic_id (FK)     |
-                                     | topic (String)    |
-                                     | ts (DateTime, idx)|
-                                     | payload (JSONB)   |
-                                     | value (Float)     |
-                                     +-------------------+
-```
-
-#### Detailed Table Specifications:
-
-1. **`messages` (Telemetry Storage)**:
-   - Stores raw and extracted telemetry packets from incoming MQTT messages.
-   - **`id`** (`UUID`, Primary Key): Unique message ID.
-   - **`topic_id`** (`UUID`, Foreign Key $\to$ `topics.id` on delete cascade): Bound topic configuration.
-   - **`topic`** (`String(255)`): Actual MQTT topic string (e.g. `sensor/temperature`).
-   - **`ts`** (`DateTime with timezone`, Indexed): Message arrival timestamp.
-   - **`payload`** (`JSONB`): Full raw message payload.
-   - **`value`** (`Float`, Indexed): Extracted numeric reading (e.g. `29.8`).
-   - **Composite Index**: `idx_messages_topic_id_ts_desc` on `(topic_id, ts DESC)` ensures instant time-range lookups even with millions of rows.
-
-2. **`topics` (Topic Registry & Extraction Rules)**:
-   - Configures how messages on an MQTT pattern are parsed and retained.
-   - **`pattern`**: Topic string or wildcard (`sensor/temperature`, `factory/#`, `bay/+/temp`).
-   - **`payload_format`**: `json`, `number`, or `text`.
-   - **`value_path`**: Dot/JSONPath selector for nested data (e.g. `$.temp` or `$.metrics.reading`).
-   - **`min_threshold` / `max_threshold`**: Floating-point alert limits.
-   - **`retain_days`**: Message lifetime (default 7 days).
-
-3. **`brokers` (Broker & Edge Connection Registry)**:
-   - Stores connection parameters for local or remote MQTT brokers.
-   - **`password_enc`**: Sensitive passwords are never saved in plaintext; they are encrypted at rest using **Fernet symmetric cryptography**.
-
-4. **`rules` & `rule_execution_logs` (Automation & Alarms)**:
-   - Stores condition rules (`sensor/temperature > 35` for `120s`), automated actions (`publish OFF to control/relay1`), and audit trails of all triggered alarms.
-
-5. **`dashboards` & `widgets`**:
-   - Stores user dashboard configuration, widget types (`stat`, `gauge`, `line`, `switch`, `button`), and card layouts.
-
----
-
-### 2.2. Ingestion Buffer (FastAPI Backend Memory)
-To protect PostgreSQL from being overwhelmed by high-frequency MQTT traffic (e.g., 5,000 packets/sec):
-- Incoming MQTT packets are pushed into an asynchronous memory queue (`IngestService` in `backend/app/services/ingest.py`).
-- A background worker flushes batches of up to **200 messages** or every **0.5 seconds** using bulk insert (`session.add_all()`).
-
----
-
-### 2.3. Browser Client State (Zustand Memory)
-The Next.js frontend maintains low-latency data in browser memory:
-- **`topicData` Ring Buffer**: Retains up to **300 telemetry points** per topic in RAM for instant, smooth SVG graph animation.
-- **`messages` Live Table**: Retains the last **100 packets** in RAM for the live message stream.
-- **`activeAlerts`**: Tracks active breach conditions for visual alarms.
-
----
-
-### 2.4. Data Retention Cleanup Worker (Automated Pruning)
-To prevent disk exhaustion over long operating periods:
-- The backend runs an automated background worker (`RetentionWorker` in `backend/app/services/retention.py`).
-- Every **60 minutes**, it calculates:
-  $$\text{Cutoff Timestamp} = \text{Current Time} - \text{retain\_days}$$
-- Any records in `messages` older than the topic's `retain_days` are automatically purged in batch transactions.
-
----
-
-## 3. How to Add a Device to the Project
-
-In Lansub MQTT, connecting a physical or virtual device involves two steps:
-1. **Network Registration (Broker Connection)**: Authorizing and verifying the communication channel.
-2. **Telemetry Mapping (Topics & Widgets)**: Registering the sensor topics and binding them to dashboard widgets.
-
-### Step-by-Step Walkthrough:
-
-#### Method A: Via the Web Dashboard UI
-
-1. **Navigate to Devices**:
-   - Open [http://localhost:7000/devices](http://localhost:7000/devices) (or your remote IP).
-   - Click **+ Add Device** (or configure under **Settings $\to$ Brokers**).
-
-2. **Configure Connection Details**:
-   - **Device / Connection Name**: e.g., `ESP32-Warehouse-01`
-   - **Protocol**: Select `mqtt://` (standard TCP) or `mqtts://` (TLS encrypted).
-   - **MQTT Version**: `3.1.1` (standard) or `5.0`.
-   - **Host**:
-     - *If using the built-in container broker*: Enter `mosquitto` (internal Docker hostname).
-     - *If connecting to external cloud broker*: Enter the domain (e.g., `broker.emqx.io`, `xyz.hivemq.cloud`).
-   - **Port**: `1883` (plaintext) or `8883` (TLS).
-   - **Client ID**: e.g., `client_esp32_warehouse_01` (leave blank for auto-generation).
-   - **Username / Password**: Optional authentication credentials.
-
-3. **Verify Connection**:
-   - Click **Test Connection**. The backend sends an ephemeral MQTT ping.
-   - Upon receiving `✓ Connection successful`, click **Add Device**.
-
-4. **Register Telemetry Topics**:
-   - Navigate to **Settings $\to$ Topics**.
-   - Click **Add Topic**.
-   - **Broker**: Select your configured device/broker.
-   - **Topic Pattern**: Enter the topic the device publishes to (e.g., `sensor/temperature`).
-   - **Payload Format**: Choose `JSON`, `Number`, or `Text`.
-   - **JSON Value Path**: If JSON, specify `$.value` or `$.temp`.
-   - **Unit**: e.g., `°C`.
-   - **Warning / Danger Limits**: e.g., Warning: `25`, Danger: `30`.
-
-5. **Bind to Dashboard Widgets**:
-   - Navigate to **Dashboard** (`/`).
-   - Click **+ Add Widget**.
-   - Choose **Gauge Dial**, **Stat Card**, or **Line Chart**.
-   - Select your registered topic.
-   - The widget will immediately begin rendering incoming real-time telemetry!
-
----
-
-#### Method B: Programmatic Registration via REST API
-
-You can automate device registration using `curl` or any HTTP client:
-
-```bash
-# 1. Obtain JWT Access Token
-TOKEN=$(curl -s -X POST http://localhost:7001/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@example.com", "password": "AdminSecurePassword123!"}' \
-  | jq -r .access_token)
-
-# 2. Register Device Connection (Broker)
-BROKER_ID=$(curl -s -X POST http://localhost:7001/api/brokers \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "ESP32-FactoryFloor",
-    "host": "mosquitto",
-    "port": 1883,
-    "tls": false,
-    "client_id": "esp32_factory_01",
-    "enabled": true
-  }' | jq -r .id)
-
-# 3. Register Sensor Telemetry Topic
-curl -s -X POST http://localhost:7001/api/topics \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"broker_id\": \"$BROKER_ID\",
-    \"pattern\": \"sensor/temperature\",
-    \"label\": \"Factory Temperature\",
-    \"payload_format\": \"json\",
-    \"value_path\": \"$.value\",
-    \"unit\": \"°C\",
-    \"min_threshold\": 15.0,
-    \"max_threshold\": 32.0,
-    \"retain_days\": 7,
-    \"enabled\": true
-  }"
-```
-
----
-
-## 4. Demo Data & Payloads (Ready to Use)
-
-Below are production-grade demo payloads formatted to immediately trigger all visual states (Normal, Warning, Critical High) and control loops.
-
-### 4.1. Core Sensor Telemetry Payloads
-
-#### 1. Temperature Sensor (`sensor/temperature`)
-* **Format**: JSON
-* **Topic**: `sensor/temperature`
-* **Default Thresholds**: Warning at `25.0°C`, Danger at `30.0°C`
-
-```json
-// Normal Reading (Emerald State)
-{
-  "value": 23.4,
-  "temp": 23.4,
-  "unit": "°C",
-  "humidity": 48.2,
-  "relay": "OFF",
-  "timestamp": "2026-11-13T09:40:00Z"
-}
-
-// Warning Reading (Amber State)
-{
-  "value": 27.8,
-  "temp": 27.8,
-  "unit": "°C",
-  "humidity": 55.0,
-  "relay": "OFF",
-  "timestamp": "2026-11-13T09:41:00Z"
-}
-
-// Critical High Reading (Rose / Red Pulsing State + Triggers Rules)
-{
-  "value": 36.2,
-  "temp": 36.2,
-  "unit": "°C",
-  "humidity": 68.4,
-  "relay": "ON",
-  "timestamp": "2026-11-13T09:42:00Z"
-}
-```
-
-#### 2. Humidity Sensor (`sensor/humidity`)
-* **Format**: JSON
-* **Topic**: `sensor/humidity`
-* **Range**: `0 – 100 %`
-
-```json
-{
-  "value": 52.0,
-  "humidity": 52.0,
-  "unit": "%",
-  "sensor_id": "dht22_zone_b",
-  "timestamp": "2026-11-13T09:40:00Z"
-}
-```
-
-#### 3. Atmospheric Pressure Barometer (`sensor/pressure`)
-* **Format**: JSON
-* **Topic**: `sensor/pressure`
-* **Unit**: `hPa`
-
-```json
-{
-  "value": 1014.25,
-  "pressure": 1014.25,
-  "unit": "hPa",
-  "altitude_m": 45.2,
-  "timestamp": "2026-11-13T09:40:00Z"
-}
-```
-
-#### 4. Industrial Power Meter (`factory/machine1/power`)
-* **Format**: JSON
-* **Topic**: `factory/machine1/power`
-* **Unit**: `kW`
-
-```json
-{
-  "value": 14.8,
-  "kw": 14.8,
-  "voltage": 398.2,
-  "current": 21.5,
-  "power_factor": 0.94,
-  "spike": false,
-  "timestamp": "2026-11-13T09:40:00Z"
-}
-```
-
-#### 5. Digital Twin Node Telemetry (`devices/esp32_01/telemetry`)
-* **Format**: JSON
-* **Topic**: `devices/esp32_01/telemetry`
-
-```json
-{
-  "device_id": "ESP32-001",
-  "status": "online",
-  "uptime_sec": 84210,
-  "wifi_rssi_dbm": -58,
-  "free_heap_bytes": 184200,
-  "metrics": {
-    "temperature": 29.5,
-    "humidity": 51.0,
-    "pressure": 1008.4
-  },
-  "timestamp": "2026-11-13T09:40:00Z"
-}
-```
-
-#### 6. Relay & Actuator Control Topics (`control/relay1`)
-* **Format**: Plain Text or JSON
-* **Publish Topic**: `control/relay1`
-* **Acknowledgment Topic**: `control/ack`
+## 2. Repository & Directory Structure
 
 ```text
-ON
+Lansub MQTT/
+├── .env.example                 # Template environment variables and port mappings
+├── docker-compose.yml           # 4-service stack: db, mosquitto, backend, frontend
+├── Makefile                     # Build, dev, migration, and test automation targets
+├── mosquitto/
+│   └── config/mosquitto.conf    # Mosquitto listener (1883), anonymous auth, persistence
+├── scripts/
+│   └── simulator.py             # Bidirectional Paho MQTT telemetry & command responder
+├── backend/
+│   ├── Dockerfile               # Python 3.12-slim + uvicorn app.main:app
+│   ├── requirements.txt         # FastAPI, SQLAlchemy[asyncio], asyncpg, aiomqtt, etc.
+│   ├── alembic.ini              # Alembic migration configuration
+│   ├── alembic/versions/        # 001_initial_schema, 002_add_thresholds, 003_add_rules
+│   ├── tests/                   # Unit & schema tests (auth, ingest, matcher, rules, CRUD)
+│   └── app/
+│       ├── main.py              # FastAPI app, lifespan workers, CORS, /health, /ws
+│       ├── config.py            # Pydantic BaseSettings (.env loading)
+│       ├── db.py                # Async engine, session factory, init_db()
+│       ├── api/                 # REST routers mounted under /api
+│       ├── models/              # SQLAlchemy ORM models
+│       ├── schemas/             # Pydantic v2 request/response schemas
+│       ├── mqtt/                # MQTTManager, BrokerClientWorker, wildcard matcher
+│       ├── services/            # IngestService, RuleEngine, RetentionWorker, security, seed
+│       └── ws/                  # WebSocketHub connection & fan-out manager
+└── frontend/
+    ├── Dockerfile               # Multi-stage Node 20-alpine build
+    ├── package.json             # Next.js 15.0.1, React 18.3.1, Zustand 5, Tailwind, Lucide
+    ├── next.config.mjs          # reactStrictMode: false
+    ├── app/                     # App Router pages (landing, dashboard, devices, etc.)
+    ├── components/
+    │   ├── layout/              # Sidebar, Topbar, Toaster
+    │   └── widgets/             # StatCard, GaugeWidget, LineChart, MultiLineChart,
+    │                            # MessageTable, SwitchWidget, ButtonWidget
+    └── lib/                     # api.ts, store.ts, ws-client.ts, toast-store.ts
 ```
-*(or `OFF`)*
 
 ---
 
-## 5. How to Stream Demo Data into the Project
+## 3. Tech Stack & Dependencies
 
-You can inject telemetry using any of the four options below:
+| Layer | Technologies | Notes |
+|---|---|---|
+| **Frontend** | Next.js `^15.0.1`, React `^18.3.1`, TypeScript `^5.6.3`, Tailwind CSS `^3.4.14`, Zustand `^5.0.0`, `lucide-react`, `clsx`, `tailwind-merge` | App Router UI (`use client` pages), custom SVG charts/gauges, no external chart library |
+| **Backend** | Python 3.12, FastAPI, Uvicorn, Pydantic / `pydantic-settings`, `email-validator` | Async API and background worker orchestration via FastAPI `lifespan` |
+| **Database & ORM** | PostgreSQL 16 (`postgres:16-alpine`), SQLAlchemy (asyncio), `asyncpg`, Alembic | JSONB storage for payloads/layouts; `init_db()` runs `Base.metadata.create_all` on boot |
+| **MQTT & Parsing** | Eclipse Mosquitto 2 (`eclipse-mosquitto:2`), `aiomqtt`, `jsonpath-ng` | Multi-broker async clients with exponential reconnect backoff (1s to 30s) |
+| **Security** | `pyjwt` (HS256), `argon2-cffi` (with PBKDF2 fallback), `cryptography` (Fernet) | Passwords hashed with Argon2; broker passwords encrypted at rest with Fernet |
+| **Testing** | `pytest`, `pytest-asyncio`, `httpx`, `unittest` | Unit tests covering schemas, security, matcher, ingest extraction, rule conditions |
+| **Simulator** | `paho-mqtt` (`scripts/simulator.py`) | Standalone CLI script for streaming telemetry and responding to `control/#` & `switch/#` |
 
-### Option 1: Built-in Python IoT Simulator (Recommended)
+---
 
-The repository includes a bidirectional multi-sensor telemetry simulator at `scripts/simulator.py`.
+## 4. Data Persistence & Database Schema
+
+### 4.1. PostgreSQL Tables
+
+The ORM models in `backend/app/models/` and Alembic migrations (`001` through `003`) define 8 tables:
+
+```text
+  users (1) ──────< (*) brokers (1) ──────< (*) topics (1) ──────< (*) messages
+    │                                              │
+    ├──────< (*) dashboards (1) ──────< (*) widgets ┘ (SET NULL on topic delete)
+    │
+    └──────< (*) rules (1) ──────< (*) rule_execution_logs
+```
+
+1. **`users`** (`backend/app/models/user.py`)
+   - `id` (`UUID`, PK), `email` (`String(255)`, unique, indexed), `password_hash` (`String(255)`), `created_at` (`DateTime(timezone=True)`).
+2. **`brokers`** (`backend/app/models/broker.py`)
+   - `id` (`UUID`, PK), `user_id` (FK -> `users.id`, cascade), `name`, `host`, `port` (default `1883`), `username`, `password_enc` (Fernet-encrypted), `tls` (`Boolean`), `client_id`, `enabled` (`Boolean`).
+3. **`topics`** (`backend/app/models/topic.py`)
+   - `id` (`UUID`, PK), `user_id` (FK), `broker_id` (FK -> `brokers.id`, cascade), `pattern` (supports `+` and `#` MQTT wildcards), `label`, `qos`, `payload_format` (`json` | `text` | `number`), `value_path` (e.g. `$.temp`), `unit`, `min_threshold`, `max_threshold`, `retain_days` (default `7`), `enabled`, `created_at`.
+4. **`messages`** (`backend/app/models/message.py`)
+   - `id` (`UUID`, PK), `topic_id` (FK -> `topics.id`, cascade), `topic` (`String(255)`), `ts` (`DateTime(timezone=True)`, indexed), `payload` (`JSONB`), `value` (`Float`).
+   - Composite index: `idx_messages_topic_id_ts_desc` on `(topic_id, ts DESC)` for fast time-range history queries.
+5. **`dashboards` & `widgets`** (`backend/app/models/dashboard.py`)
+   - `dashboards`: `id`, `user_id`, `name`, `layout` (`JSONB`, e.g. `{"cols": 3}`).
+   - `widgets`: `id`, `dashboard_id` (FK, cascade), `type` (`line` | `gauge` | `stat` | `table` | `switch` | `button`), `topic_id` (FK -> `topics.id`, `SET NULL`), `config` (`JSONB`), `position` (`JSONB`).
+6. **`rules` & `rule_execution_logs`** (`backend/app/models/rule.py`)
+   - `rules`: `id`, `user_id`, `name`, `enabled`, `condition_topic`, `operator` (`>`, `<`, `>=`, `<=`, `==`, `!=`), `threshold_value`, `duration_seconds`, `action_type` (`publish_mqtt` | `notify_only` | `both`), `target_broker_id` (FK -> `brokers.id`, `SET NULL`), `target_topic`, `target_payload`, `severity` (`info` | `warning` | `danger`), `enable_toast`, `enable_browser_push`, `cooldown_seconds`, `last_triggered_at`, `created_at`.
+   - `rule_execution_logs`: `id`, `rule_id` (FK, cascade), `user_id` (FK, cascade), `rule_name`, `triggered_at`, `trigger_value`, `action_taken`.
+
+### 4.2. Memory & Client-Side Buffers
+
+- **Backend Ingestion Buffer (`IngestService`)**: `asyncio.Queue(maxsize=10000)` flushes to PostgreSQL via `session.add_all()` every **200 messages** or **0.5 seconds** (whichever occurs first), and drains on graceful shutdown.
+- **Data Retention (`RetentionWorker`)**: Runs every **3600 seconds** (1 hour), deleting rows in `messages` older than `now - timedelta(days=topic.retain_days)` for enabled topics where `retain_days > 0`.
+- **Frontend Zustand Store (`useAppStore`)**:
+  - `topicData[topic]`: Keeps a **300-point** `ringBuffer` per topic (plus wildcard pattern matches).
+  - `messages`: Keeps the latest **100** live packets for the `MessageTable`.
+  - `activeAlerts` & `brokerStatuses`: Tracks threshold breaches (`high` / `low`) and live broker connection states.
+
+---
+
+## 5. Backend Architecture & API Reference
+
+### 5.1. Startup Lifespan (`backend/app/main.py`)
+
+On startup, FastAPI executes:
+1. `init_db()` — creates missing tables via SQLAlchemy metadata.
+2. `seed_initial_data()` (`backend/app/services/seed.py`) — ensures:
+   - Default admin user (`ADMIN_EMAIL` / `ADMIN_PASSWORD`, syncing password if changed in `.env`).
+   - Default `"Main Dashboard"` (`layout={"cols": 3}`).
+   - Default `"Local Mosquitto"` broker (`MQTT_DEFAULT_HOST:MQTT_DEFAULT_PORT`).
+   - Starter topics: `sensor/temperature` (`$.value`, `°C`) and `test/#` (`$.value`, `units`).
+   - Starter widgets: `stat` ("Temperature Telemetry"), `switch` ("Main Relay Switch" -> `control/relay1`), and `line` ("Temperature Trend (Live)").
+3. `ingest_service.start()` — starts batch DB writer.
+4. `mqtt_manager.start()` — spawns a `BrokerClientWorker` for every enabled broker.
+5. `retention_worker.start()` — starts hourly message pruning.
+
+### 5.2. REST API Endpoints
+
+All routes under `api_router` are prefixed with `/api`. Protected endpoints require `Authorization: Bearer <JWT>`.
+
+| Router | Method & Path | Description |
+|---|---|---|
+| **Health** | `GET /health`, `GET /api/health` | Returns `status`, `active_mqtt_workers`, and `ws_connections` |
+| **Auth** (`/api/auth`) | `POST /api/auth/register` | Creates user + default `"Main Dashboard"`, returns JWT |
+| | `POST /api/auth/login` | Verifies Argon2/PBKDF2 password, returns JWT |
+| | `GET /api/auth/me` | Returns authenticated user profile |
+| | `PUT /api/auth/profile` | Updates password after verifying `current_password` |
+| **Brokers** (`/api/brokers`) | `GET /api/brokers` | Lists user's brokers with live `mqtt_manager` status |
+| | `POST /api/brokers` | Creates broker (encrypting password via Fernet) and starts worker |
+| | `GET /api/brokers/{broker_id}` | Fetches single broker details + live status |
+| | `PATCH /api/brokers/{broker_id}` | Updates broker config and restarts/removes worker |
+| | `DELETE /api/brokers/{broker_id}` | Stops worker and deletes broker |
+| | `POST /api/brokers/test` | Ephemeral `aiomqtt.Client` connection probe (5s timeout) |
+| **Topics** (`/api/topics`) | `GET /api/topics` | Lists user's registered topics |
+| | `POST /api/topics` | Creates topic and refreshes broker MQTT subscriptions |
+| | `GET /api/topics/{topic_id}` | Fetches single topic |
+| | `PATCH /api/topics/{topic_id}` | Updates topic extraction/thresholds/retention & refreshes subscriptions |
+| | `DELETE /api/topics/{topic_id}` | Deletes topic and refreshes subscriptions |
+| **History** (`/api/topics`) | `GET /api/topics/{topic_id}/history` | Queries `messages` (`range`: `1h` \| `24h` \| `7d` \| `all`, `limit`: `1..2000`) |
+| | `GET /api/topics/{topic_id}/export-csv` | Streams `text/csv` attachment (`Timestamp (UTC), Topic, Extracted Value, Raw Payload`) |
+| **Publish** (`/api/publish`) | `POST /api/publish` | Enqueues MQTT publish (`dict`/`list` -> JSON, `bool` -> `ON`/`OFF`, else `str`) |
+| **Dashboards** (`/api/dashboards`) | `GET /api/dashboards` | Returns user's dashboard + widgets (auto-creates if missing) |
+| | `POST /api/dashboards/widgets` | Adds a widget to the dashboard |
+| | `PATCH /api/dashboards/widgets/{widget_id}` | Updates widget config/type/topic/position |
+| | `DELETE /api/dashboards/widgets/{widget_id}` | Removes widget |
+| **Rules** (`/api/rules`) | `GET /api/rules` | Lists user's automation rules |
+| | `POST /api/rules` | Creates automation rule |
+| | `GET /api/rules/logs` | Lists `RuleExecutionLog` entries (`limit` default `50`) |
+| | `GET /api/rules/{rule_id}` | Fetches single rule |
+| | `PUT /api/rules/{rule_id}` | Updates rule fields |
+| | `POST /api/rules/{rule_id}/toggle` | Toggles rule `enabled` boolean |
+| | `DELETE /api/rules/{rule_id}` | Deletes rule |
+
+### 5.3. WebSocket Protocol (`/ws`)
+
+- **Connection**: `ws://<backend-host>:<port>/ws?token=<JWT>` (rejects invalid tokens with `WS_1008_POLICY_VIOLATION`).
+- **Client -> Server actions**:
+  - `{"action": "subscribe", "topics": ["sensor/#", ...]}` -> replies `{"type": "subscribed", "topics": [...]}`
+  - `{"action": "unsubscribe", "topics": [...]}` -> replies `{"type": "unsubscribed", "topics": [...]}`
+  - `{"action": "ping"}` -> replies `{"type": "pong"}` (frontend heartbeat runs every 15s)
+- **Server -> Client events** (strictly isolated by `user_id`):
+  - `{"type": "message", "topic": ..., "payload": ..., "value": ..., "ts": ..., "alert": "high" | "low" | null}`
+  - `{"type": "broker_status", "broker_id": ..., "status": "connecting" | "connected" | "disconnected"}`
+  - `{"type": "rule_triggered", "title": ..., "message": ..., "severity": ..., "rule_id": ..., "trigger_value": ...}`
+
+### 5.4. MQTT Ingestion, Wildcards & Payload Extraction
+
+- **Wildcard Matcher** (`backend/app/mqtt/matcher.py` and `frontend/lib/store.ts`): Implements MQTT `+` (single-level) and `#` (multi-level) topic matching.
+- **Extractor** (`extract_payload_and_value` in `backend/app/services/ingest.py`):
+  1. Attempts JSON parsing when `payload_format == "json"` or payload starts with `{` / `[` (also unwraps double-encoded JSON strings once).
+  2. Extracts numeric values using `value_path` (via `jsonpath-ng`, falling back to dot-notation traversal).
+  3. Falls back to common telemetry keys (`value`, `temp`, `temperature`, `reading`, `val`, `data`, `metric`, `humidity`, `pressure`, `current`, `voltage`, `power`, `level`, `speed`), then first numeric value in the object, then raw float parsing.
+  4. **Unmatched Topic Fallback** (`BrokerClientWorker._handle_incoming_message`): If an incoming MQTT topic does not match any configured `Topic` row, it is still parsed and broadcast over WebSocket for live inspection (though not persisted to `messages`).
+
+---
+
+## 6. Frontend Architecture (`frontend/`)
+
+### 6.1. Pages & Routes
+
+| Route | File | Purpose |
+|---|---|---|
+| `/` | `app/page.tsx` | Marketing & interactive live-demo landing page (CNC/Data Center/Agri scenarios) |
+| `/login`, `/register` | `app/login/page.tsx`, `app/register/page.tsx` | JWT authentication flows (token stored in `localStorage`) |
+| `/dashboard` | `app/dashboard/page.tsx` | Main real-time dashboard: KPI StatCards, MultiLineChart, widget CRUD modal, "Send Test Data" & "Simulate Stream" buttons |
+| `/livedata` | `app/livedata/page.tsx` | Full-height live MQTT packet inspector (`MessageTable`) |
+| `/history` | `app/history/page.tsx` | Historical `LineChart` viewer (`1h`, `24h`, `7d`) with CSV download |
+| `/devices` | `app/devices/page.tsx` | Broker/device registration, connection tester, and status list |
+| `/topics` | `app/topics/page.tsx` | Topic pattern registry, payload format/JSONPath, min/max thresholds, retention days |
+| `/rules` | `app/rules/page.tsx` | Automation rule builder, enable/disable toggle, and execution audit logs |
+| `/settings` | `app/settings/page.tsx` | Account overview, password update, broker/topic counts |
+| `/settings/brokers` | `app/settings/brokers/page.tsx` | Dedicated broker management view |
+| `/settings/topics` | `app/settings/topics/page.tsx` | Legacy route redirecting to `/topics` |
+| `/digital-twin` | `app/digital-twin/page.tsx` | *Next-Gen Labs ("Soon")* interactive 3D hardware twin teaser & early-access mockup |
+| `/chatbot` | `app/chatbot/page.tsx` | *Next-Gen Labs ("Soon")* conversational AI Copilot preview teaser |
+
+### 6.2. Core UI Components & State
+
+- **Layout (`components/layout/`)**: `Sidebar.tsx` (navigation + live MQTT connection status card), `Topbar.tsx`, and `Toaster.tsx` (renders toast notifications from `useToastStore`, max 5 active toasts, 5s default duration).
+- **Widgets (`components/widgets/`)**:
+  - `StatCard.tsx`: Live metric card with trend indicator and threshold alert styling.
+  - `GaugeWidget.tsx`: Radial speedometer gauge with configurable `min`, `max`, `warningThreshold`, and `dangerThreshold`.
+  - `LineChart.tsx` & `MultiLineChart.tsx`: SVG time-series plots fed from `topicData` ring buffers or historical API queries.
+  - `MessageTable.tsx`: Live scrolling packet table with payload inspection.
+  - `SwitchWidget.tsx`: Toggle switch publishing `"ON"` / `"OFF"` to a target broker/topic via `POST /api/publish`.
+  - `ButtonWidget.tsx`: Custom action trigger button publishing configurable payloads (`primary`, `danger`, `emerald` variants).
+- **Dynamic Host Resolution (`lib/api.ts` & `lib/ws-client.ts`)**: When `NEXT_PUBLIC_API_URL` / `NEXT_PUBLIC_WS_URL` points to `localhost`, the client automatically swaps in `window.location.hostname` for remote/VM access while preserving the configured backend port (default `7001`).
+
+---
+
+## 7. Known Implementation Notes & Caveats
+
+1. **Rule Engine MQTT Publish Attribute Mismatch (`backend/app/services/rules.py`)**:
+   - In `RuleEngine.evaluate()` (lines 94–98), the MQTT action lookup checks `mqtt_manager.brokers`, whereas `MQTTManager` (`backend/app/mqtt/manager.py`) stores active workers in `self.workers`. As a result, `publish_mqtt` / `both` rule actions will raise an `AttributeError` (caught by the outer `try/except`) until updated to `mqtt_manager.workers`.
+2. **Mosquitto WebSocket Listener (`mosquitto/config/mosquitto.conf`)**:
+   - `docker-compose.yml` publishes `MQTT_WS_PORT` (`9001`), while `mosquitto/config/mosquitto.conf` currently configures only `listener 1883` with `allow_anonymous true`. To use MQTT-over-WebSockets directly from a browser, add `listener 9001` and `protocol websockets` to `mosquitto.conf`.
+3. **Database Migrations vs `init_db()`**:
+   - `backend/app/main.py` calls `Base.metadata.create_all` on startup, while `backend/alembic/versions/` also maintains migrations (`001_initial_schema.py`, `002_add_thresholds.py`, `003_add_rules.py`). For existing databases with schema changes, run `make migrate`.
+4. **Next-Gen Labs Pages**:
+   - `/digital-twin` and `/chatbot` are UI preview/teaser pages ("Soon" badge in `Sidebar.tsx`) and are not yet wired to backend LLM or 3D twin APIs.
+
+---
+
+## 8. Environment Variables & Port Mapping
+
+Defined in `.env.example` and consumed by `docker-compose.yml` and `backend/app/config.py`:
+
+| Variable | `.env.example` Value | `docker-compose.yml` Default | Purpose |
+|---|---|---|---|
+| `POSTGRES_USER` | `app` | `app` | PostgreSQL username |
+| `POSTGRES_PASSWORD` | `app_secret` | `app_secret` | PostgreSQL password |
+| `POSTGRES_DB` | `mqtt` | `mqtt` | PostgreSQL database name |
+| `DATABASE_URL` | `postgresql+asyncpg://app:app_secret@db:5432/mqtt` | same | Async SQLAlchemy connection string |
+| `JWT_SECRET` | `super_secret_jwt_key_at_least_32_characters_long` | fallback in `config.py` | HS256 JWT signing secret |
+| `JWT_ALGORITHM` | `HS256` | `HS256` | JWT signing algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | `1440` | JWT expiration (24 hours) |
+| `FERNET_KEY` | `vX1K4-z8_hYQ3mK6_2j8b1n3P9q7xW4_k5M8r0T2y1A=` | same | Symmetric key for `brokers.password_enc` |
+| `ADMIN_EMAIL` | `admin@example.com` | `admin@example.com` | Seeded admin login email |
+| `ADMIN_PASSWORD` | `AdminSecurePassword123!` | `AdminSecurePassword123!` | Seeded admin password |
+| `FRONTEND_PORT` | `7000` | `3000` | Host port mapped to frontend container `:3000` |
+| `BACKEND_PORT` | `7001` | `8000` | Host port mapped to backend container `:8000` |
+| `MQTT_PORT` | `7003` | `1883` | Host port mapped to Mosquitto TCP `:1883` |
+| `MQTT_WS_PORT` | `7004` | `9001` | Host port mapped to Mosquitto `:9001` |
+| `DB_PORT` | `7005` | `5432` | Host port mapped to PostgreSQL `:5432` |
+| `MQTT_DEFAULT_HOST` | `mosquitto` | `mosquitto` | Default seeded broker host |
+| `MQTT_DEFAULT_PORT` | `1883` | `1883` | Default seeded broker port |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:7001` | `http://localhost:${BACKEND_PORT:-8000}` | Frontend REST base URL |
+| `NEXT_PUBLIC_WS_URL` | `ws://localhost:7001/ws` | `ws://localhost:${BACKEND_PORT:-8000}/ws` | Frontend WebSocket URL |
+
+---
+
+## 9. Development, Testing & Operations (`Makefile`)
+
+### Common Commands
+- **Start full Docker stack**: `make up` (copies `.env.example` to `.env` if missing, then runs `docker compose up -d --build`).
+- **Start infra only (DB + Mosquitto)**: `make dev-infra`
+- **Local backend / frontend hot-reload**: `make dev-backend` / `make dev-frontend`
+- **Run DB migrations**: `make migrate` (or `make makemigrations MSG="..."`)
+- **View logs / status**: `make logs` / `make status`
+- **Teardown & remove volumes**: `make clean`
+
+### Test Suite
+- **Backend tests** (`backend/tests/`):
+  - `test_api_crud.py`: Pydantic schema validation (`UserRegister`, `BrokerCreate`, `TopicCreate`, `PublishRequest`, `WidgetCreate`).
+  - `test_auth.py`: Password hashing/verification, JWT creation/decoding, Fernet encryption/decryption.
+  - `test_ingest.py`: `extract_payload_and_value` across JSON, dot/JSONPath, numeric, text, and fallback formats.
+  - `test_matcher.py`: `topic_matches` exact, `+`, `#`, and edge cases.
+  - `test_rules.py`: `RuleEngine._eval_condition` operators and `RuleCreate` / `ProfileUpdate` schemas.
+  - Run via Docker: `make test-backend` (`docker compose exec backend pytest -v`).
+- **Frontend lint**: `make test-frontend` (`cd frontend && npm run lint`).
+
+---
+
+## 10. Quick-Start: Devices, Demo Data & Simulator
+
+### 10.1. Connecting a Device (UI or REST API)
+
+1. Open **Devices** (`/devices`) or **Settings -> Brokers** (`/settings/brokers`):
+   - Use host `mosquitto` and port `1883` for the bundled container broker, or an external broker domain/port (with optional TLS `mqtts://`).
+   - Click **Test Connection** (`POST /api/brokers/test`), then **Add Device**.
+2. Open **Topics & Thresholds** (`/topics`) to register topic patterns (e.g., `sensor/temperature`), payload format (`json`, `number`, `text`), `value_path` (`$.value`), units, min/max thresholds, and `retain_days`.
+3. Open **Dashboard** (`/dashboard`) and click **+ Add Widget** to bind a `stat`, `gauge`, `line`, `switch`, or `button` widget.
+
+### 10.2. Running the Built-in IoT Simulator (`scripts/simulator.py`)
 
 ```bash
-# In your terminal (Windows PowerShell or Linux):
 python scripts/simulator.py --host localhost --port 7003 --interval 1.0
 ```
 
-* **What it does automatically**:
-  - Connects to the Mosquitto broker on port `7003`.
-  - Concurrently streams sinusoidal telemetry with realistic noise to:
-    - `sensor/temperature`
-    - `sensor/humidity`
-    - `sensor/pressure`
-    - `test/sensor1`
-    - `factory/machine1/power`
-  - Subscribes to `control/#`. When you toggle a **Switch** or trigger an **Automation Rule** on the web dashboard, the simulator receives the command in real time and publishes an ACK back to `control/ack`.
+- Publishes periodic JSON telemetry to:
+  - `sensor/temperature` (`value`, `temp`, `humidity`, `relay` state)
+  - `sensor/humidity` (`value`, `humidity`)
+  - `sensor/pressure` (`value`, `pressure` in `hPa`)
+  - `test/sensor1` (`value`, `pressure` in `bar`)
+  - `factory/machine1/power` (`value`, `kw`, `voltage`, occasional `spike: true`)
+- Subscribes to `control/#` and `switch/#`, updates internal simulated actuator states (`relay1`, etc.), and publishes acknowledgments back to `control/ack`.
+
+### 10.3. Alternative Telemetry Injection
+
+- **Dashboard UI**: Use **Send Test Data** (one-shot) or **Simulate Stream** (every 2 seconds) in `/dashboard`.
+- **CLI (`mosquitto_pub`)**:
+  ```bash
+  mosquitto_pub -h localhost -p 7003 -t "sensor/temperature" -m '{"value": 36.8, "temp": 36.8, "unit": "°C"}'
+  ```
+- **REST API**:
+  ```bash
+  curl -X POST http://localhost:7001/api/publish \
+    -H "Authorization: Bearer <JWT_TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"broker_id": "<BROKER_UUID>", "topic": "control/relay1", "payload": "ON", "qos": 0, "retain": false}'
+  ```
 
 ---
 
-### Option 2: Dashboard UI Test Controls (Instant 1-Click)
+## 11. Deployment Verification Checklist
 
-1. Open the Dashboard at [http://localhost:7000/dashboard](http://localhost:7000/dashboard).
-2. In the top action bar:
-   - Click **Send Test Data**: Publishes a single random reading across temperature, humidity, and pressure.
-   - Click **Simulate Stream**: Automatically publishes telemetry every 2 seconds. Click again to pause.
-
----
-
-### Option 3: Command-Line Publishing (via `mosquitto_pub`)
-
-If you have `mosquitto-clients` installed locally:
-
-```bash
-# Publish Normal Temperature
-mosquitto_pub -h localhost -p 7003 -t "sensor/temperature" -m '{"value": 24.5, "temp": 24.5, "unit": "°C"}'
-
-# Publish Critical High Temperature (will trigger Warning/Critical UI & Rules)
-mosquitto_pub -h localhost -p 7003 -t "sensor/temperature" -m '{"value": 36.8, "temp": 36.8, "unit": "°C"}'
-
-# Publish Humidity Reading
-mosquitto_pub -h localhost -p 7003 -t "sensor/humidity" -m '{"value": 54.2, "humidity": 54.2, "unit": "%"}'
-
-# Publish Actuator Command
-mosquitto_pub -h localhost -p 7003 -t "control/relay1" -m "ON"
-```
-
----
-
-### Option 4: REST API Publishing (`POST /api/publish`)
-
-Publish messages through the backend API directly:
-
-```bash
-curl -X POST http://localhost:7001/api/publish \
-  -H "Authorization: Bearer <YOUR_JWT_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "broker_id": "<YOUR_BROKER_UUID>",
-    "topic": "sensor/temperature",
-    "payload": "{\"value\": 31.5, \"unit\": \"°C\"}",
-    "qos": 0,
-    "retain": false
-  }'
-```
-
----
-
-## 6. Testing Automation Rules & Fail-Safes
-
-You can verify the automated rule engine:
-
-1. Navigate to **Rules & Alarms** (`/rules`).
-2. Click **+ New Rule**:
-   - **Name**: `Emergency Overheat Cutoff`
-   - **Condition Topic**: `sensor/temperature`
-   - **Operator**: `>`
-   - **Threshold**: `32.0`
-   - **Duration**: `0` seconds (instant trigger)
-   - **Action Type**: `Publish MQTT & In-App Notification`
-   - **Target Topic**: `control/relay1`
-   - **Target Payload**: `OFF`
-   - **Severity**: `Critical`
-3. Save the rule.
-4. Now publish a high temperature:
-   ```bash
-   mosquitto_pub -h localhost -p 7003 -t "sensor/temperature" -m '{"value": 37.5}'
-   ```
-5. **Expected Results**:
-   - A red **Toast Notification** pops up in the top-right corner.
-   - The backend automatically executes and publishes `OFF` to `control/relay1`.
-   - The execution is permanently logged under the **Execution Logs** table on `/rules`.
-
----
-
-## 7. Service Port Mapping Reference
-
-| Service | Host Port | Internal Port | Protocol | Purpose |
-|---|---|---|---|---|
-| **Frontend** | `7000` | `3000` | HTTP | Next.js Light-Theme Dashboard UI |
-| **Backend** | `7001` | `8000` | HTTP / WS | FastAPI REST API & `/ws` WebSocket Hub |
-| **Mosquitto TCP** | `7003` | `1883` | MQTT | Device telemetry TCP ingest |
-| **Mosquitto WS** | `7004` | `9001` | MQTT over WS | Browser-direct MQTT transport |
-| **PostgreSQL** | `7005` | `5432` | TCP | Relational database (internal storage) |
-
----
-
-## 8. Summary Checklist for New Deployments
-
-- [ ] Run `docker compose up -d`
-- [ ] Log in at `http://localhost:7000` (`admin@example.com` / `AdminSecurePassword123!`)
-- [ ] Verify **MQTT Status** indicator at the bottom-left shows `Connected to broker`
-- [ ] Launch `python scripts/simulator.py --host localhost --port 7003`
-- [ ] Watch real-time multi-line charts, speedometer radial gauges, and recent activity tables populate live!
-
+- [ ] Initialize `.env` (`make setup`) and verify `JWT_SECRET`, `FERNET_KEY`, and `ADMIN_PASSWORD`
+- [ ] Start stack (`make up`) and check `GET http://localhost:7001/health`
+- [ ] Log in at `http://localhost:7000/login` (default `.env.example`: `admin@example.com` / `AdminSecurePassword123!`)
+- [ ] Confirm sidebar **MQTT Status** displays `Connected to broker`
+- [ ] Run `python scripts/simulator.py --host localhost --port 7003` and verify live charts, widgets, and `/livedata` updates

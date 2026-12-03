@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Box,
   Bot,
+  Plug,
 } from "lucide-react";
 import { useAppStore } from "@/lib/store";
 
@@ -49,6 +50,7 @@ export function Sidebar() {
     {
       title: "Management",
       items: [
+        { name: "Connect", href: "/connect", icon: Plug },
         { name: "Devices", href: "/devices", icon: Cpu },
         { name: "Topics & Thresholds", href: "/topics", icon: SlidersHorizontal },
         { name: "Rules & Alarms", href: "/rules", icon: ShieldAlert },
